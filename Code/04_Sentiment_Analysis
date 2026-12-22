@@ -1,0 +1,598 @@
+
+"""
+
+PART 4: CONTENT ANALYSIS - SENTIMENT
+
+Purpose:
+	- Analyzes the disclosure tone of AI-related corporate announcements using Financial-RoBERTa
+
+
+Contained steps:
+        - Loads the prepared AI event dataset from Part 3
+        - Selects Reuters full stories or headlines for sentiment analysis
+        - Classifies AI-related announcements as positive, neutral, or negative using Financial-RoBERTa
+        - Calculates a continuous disclosure tone score based on sentiment probabilities
+        - Integrates the sentiment results into the existing event dataset
+
+Input: 
+	- SPX_AI_EVENTS_WITH_PRICES.xlsx created in Part 3
+
+Output: 
+	- SPX_AI_EVENTS_WITH_SENTIMENT
+	
+Important notes:
+	- The query is designed for any Python-based coding Environment, such as Microsoft Visual Studio Code
+	- Since no LSEG API requests are made, LSEG data is not required
+
+"""
+
+###############################################################################################################
+# 4.1 PREPARATIONS
+###############################################################################################################
+
+# IMPORT OF REQUIRED LIBRARIES
+
+import pandas as pd
+import numpy as np
+import torch
+import re
+import json
+import hashlib
+
+from pathlib import Path
+from html import unescape
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
+
+
+# DEFINITION OF FILE PATHS
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+INPUT_FILE = (
+    BASE_DIR / "data" / "SPX_AI_EVENTS_WITH_PRICES.xlsx"
+)
+
+OUTPUT_DIR = BASE_DIR / "output"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Same output layout, separate filename to preserve the original FinBERT export.
+OUTPUT_FILE = (
+    OUTPUT_DIR / "SPX_AI_EVENTS_WITH_SENTIMENT.xlsx"
+)
+
+# Separate model cache; do not mix FinBERT and RoBERTa results.
+CONTENT_ANALYSIS_CACHE = (
+    OUTPUT_DIR / "SPX_AI_FINANCIAL_ROBERTA_FULL_CACHE.json"
+)
+
+
+# DEFINE ANALYSIS PARAMETERS
+
+MODEL_NAME = "soleimanian/financial-roberta-large-sentiment"
+
+# None = analyze all AI events
+TEST_LIMIT = None
+
+# Number of text chunks processed together
+# RoBERTa Large requires more memory; batch size does not change the scoring method.
+BATCH_SIZE = 1
+
+
+# LOAD EXISTING DATASET FROM PART 3
+
+events = pd.read_excel(INPUT_FILE)
+
+
+# VALIDATE REQUIRED COLUMNS
+
+required_columns = [
+    "Event_ID",
+    "Headline",
+    "Story Text",
+    "storyId"
+]
+
+missing_columns = [
+    col for col in required_columns
+    if col not in events.columns
+]
+
+if missing_columns:
+    raise RuntimeError(
+        f"Missing required columns: {missing_columns}"
+    )
+
+
+print("Dataset loaded successfully.")
+print("Total AI events:", len(events))
+print("Number of columns:", len(events.columns))
+
+print("\nReuters content availability:")
+print("Headlines:", events["Headline"].notna().sum())
+print("Full stories:", events["Story Text"].notna().sum())
+print("Reuters story IDs:", events["storyId"].notna().sum())
+
+
+###############################################################################################################
+# 4.2 INITIALISING FINANCIAL-ROBERTA MODEL
+###############################################################################################################
+
+# LOAD TOKENIZER AND PRETRAINED MODEL
+
+print("\nLoading Financial-RoBERTa model...")
+
+tokenizer = AutoTokenizer.from_pretrained(
+    MODEL_NAME
+)
+
+model = AutoModelForSequenceClassification.from_pretrained(
+    MODEL_NAME
+)
+
+model.eval()
+
+# Use CPU
+device = torch.device("cpu")
+model.to(device)
+
+
+# IDENTIFY MODEL LABELS
+
+id_to_label = {
+    int(index): label.lower()
+    for index, label in model.config.id2label.items()
+}
+
+label_to_id = {
+    label: index
+    for index, label in id_to_label.items()
+}
+
+expected_labels = {"positive", "negative", "neutral"}
+
+if set(label_to_id) != expected_labels:
+    raise RuntimeError(
+        f"Unexpected Financial-RoBERTa labels: {label_to_id}"
+    )
+
+
+# DETERMINE MAXIMUM TEXT CHUNK SIZE
+
+max_model_tokens = min(
+    model.config.max_position_embeddings,
+    512
+)
+
+tokens_per_chunk = (
+    max_model_tokens
+    - tokenizer.num_special_tokens_to_add(pair=False)
+)
+
+print("Financial-RoBERTa loaded successfully.")
+print("Maximum content tokens per chunk:", tokens_per_chunk)
+
+
+###############################################################################################################
+# 4.3 PREPAREATION OF REUTERS TEXTS
+###############################################################################################################
+
+# DEFINE TEXT CLEANING FUNCTION
+
+def clean_story_text(text):
+
+    if pd.isna(text):
+        return ""
+
+    text = unescape(str(text))
+
+    text = re.sub(
+        r"<[^>]+>",
+        " ",
+        text
+    )
+
+    text = re.sub(
+        r"\s+",
+        " ",
+        text
+    ).strip()
+
+    return text
+
+
+# DEFINE TEXT SELECTION
+
+def select_analysis_text(headline, story_text):
+
+    headline = clean_story_text(headline)
+    story_text = clean_story_text(story_text)
+
+    # Use Reuters full story when available; otherwise use headline
+    return story_text if story_text else headline
+
+
+###############################################################################################################
+# 4.4 DEFINITION OF FINANCIAL-ROBERTA SENTIMENT ANALYSIS
+###############################################################################################################
+
+def calculate_roberta_tone(text):
+
+    # Tokenize the complete text without truncation
+
+    token_ids = tokenizer.encode(
+        text,
+        add_special_tokens=False,
+        truncation=False
+    )
+
+    if not token_ids:
+        raise ValueError("Cannot classify an empty text.")
+
+    # Split longer stories into model-compatible chunks
+
+    chunks = [
+        token_ids[i:i + tokens_per_chunk]
+        for i in range(0, len(token_ids), tokens_per_chunk)
+    ]
+
+    probability_sum = np.zeros(
+        model.config.num_labels,
+        dtype=float
+    )
+
+    total_tokens = 0
+
+    # Process text chunks in batches
+
+    for start in range(0, len(chunks), BATCH_SIZE):
+
+        batch_chunks = chunks[
+            start:start + BATCH_SIZE
+        ]
+
+        batch_weights = np.array(
+            [len(chunk) for chunk in batch_chunks],
+            dtype=float
+        )
+
+        # Add RoBERTa special tokens (<s> and </s>) to each text chunk
+
+        batch_input_ids = [
+            [tokenizer.cls_token_id] + chunk + [tokenizer.sep_token_id]
+            for chunk in batch_chunks
+        ]
+
+        # Pad shorter chunks to the same length
+
+        max_length = max(
+            len(ids) for ids in batch_input_ids
+        )
+
+        input_ids = torch.tensor(
+            [
+                ids + [tokenizer.pad_token_id] * (max_length - len(ids))
+                for ids in batch_input_ids
+            ],
+            dtype=torch.long,
+            device=device
+        )
+
+        # Create attention masks
+
+        attention_mask = torch.tensor(
+            [
+                [1] * len(ids) + [0] * (max_length - len(ids))
+                for ids in batch_input_ids
+            ],
+            dtype=torch.long,
+            device=device
+        )
+
+        model_inputs = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask
+        }
+
+        # Calculate Financial-RoBERTa class probabilities
+
+        with torch.inference_mode():
+
+            outputs = model(**model_inputs)
+
+            probabilities = torch.softmax(
+                outputs.logits,
+                dim=-1
+            ).cpu().numpy()
+
+        # Aggregate probabilities weighted by chunk length
+
+        probability_sum += (
+            probabilities * batch_weights[:, None]
+        ).sum(axis=0)
+
+        total_tokens += int(batch_weights.sum())
+
+    # Calculate average class probabilities
+
+    average_probabilities = (
+        probability_sum / total_tokens
+    )
+
+    # Identify most probable sentiment
+
+    predicted_index = int(
+        np.argmax(average_probabilities)
+    )
+
+    classification = (
+        id_to_label[predicted_index].capitalize()
+    )
+
+    # Calculate continuous Financial-RoBERTa sentiment score
+
+    positive_probability = average_probabilities[
+        label_to_id["positive"]
+    ]
+
+    negative_probability = average_probabilities[
+        label_to_id["negative"]
+    ]
+
+    sentiment_score = (
+        positive_probability - negative_probability
+    )
+
+    return classification, float(sentiment_score)
+
+
+###############################################################################################################
+# 4.5 LOAD OF EXISTING CACHE
+###############################################################################################################
+
+# REUSE PREVIOUSLY CALCULATED FINANCIAL-ROBERTA RESULTS IF QUERY HAS BEEN EXECUTED ALREADY
+
+if CONTENT_ANALYSIS_CACHE.exists():
+
+    with CONTENT_ANALYSIS_CACHE.open(
+        "r",
+        encoding="utf-8"
+    ) as f:
+
+        analysis_cache = json.load(f)
+
+else:
+
+    analysis_cache = {}
+
+
+# DEFINE CACHE SAVE FUNCTION
+
+def save_analysis_cache():
+
+    temporary_file = CONTENT_ANALYSIS_CACHE.with_suffix(
+        ".json.tmp"
+    )
+
+    with temporary_file.open(
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        json.dump(analysis_cache, f)
+
+    temporary_file.replace(CONTENT_ANALYSIS_CACHE)
+
+
+print(
+    "\nAlready cached analyses:",
+    len(analysis_cache)
+)
+
+
+###############################################################################################################
+# 4.6 ANALYZING OF DISCLOSURE TONE
+###############################################################################################################
+
+# SELECT EVENTS FOR ANALYSIS
+
+if TEST_LIMIT is not None:
+
+    analysis_events = events.head(
+        TEST_LIMIT
+    ).copy()
+
+else:
+
+    analysis_events = events.copy()
+
+
+# INITIALIZE RESULTS
+
+tone_results = []
+new_analyses = 0
+
+total_events = len(analysis_events)
+
+
+# PROCESS AI EVENTS
+
+for i, (_, row) in enumerate(
+    analysis_events.iterrows(),
+    start=1
+):
+
+    # Select Reuters full story or headline
+
+    text = select_analysis_text(
+        row["Headline"],
+        row["Story Text"]
+    )
+
+    if not text:
+        raise RuntimeError(
+            f"No text available for event {row['Event_ID']}"
+        )
+
+    # Create cache key from model, method and analyzed text
+
+    cache_key = hashlib.sha256(
+        (
+            MODEL_NAME
+            + "|token_weighted_v1|"
+            + text
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+    # REUSE CACHED RESULT
+
+    if cache_key in analysis_cache:
+
+        result = analysis_cache[cache_key]
+
+        classification = result["Disclosure Tone"]
+        score = result["Disclosure Tone Score"]
+
+    else:
+
+        # Calculate Financial-RoBERTa sentiment
+
+        classification, score = calculate_roberta_tone(
+            text
+        )
+
+        # Store result in cache
+
+        analysis_cache[cache_key] = {
+            "Disclosure Tone": classification,
+            "Disclosure Tone Score": score
+        }
+
+        new_analyses += 1
+
+        # Periodically save intermediate results
+
+        if new_analyses % 20 == 0:
+            save_analysis_cache()
+
+
+    # STORE EVENT RESULT
+
+    tone_results.append(
+        (classification, score)
+    )
+
+
+    # DISPLAY PROGRESS
+
+    if i % 20 == 0 or i == total_events:
+
+        print(
+            f"Analyzed AI events: {i}/{total_events}"
+        )
+
+
+# SAVE REMAINING CACHE RESULTS
+
+save_analysis_cache()
+
+
+# ASSIGN SENTIMENT RESULTS
+
+analysis_events["Disclosure Tone"] = [
+    result[0]
+    for result in tone_results
+]
+
+analysis_events["Disclosure Tone Score"] = [
+    result[1]
+    for result in tone_results
+]
+
+
+###############################################################################################################
+# 4.7 INTEGRATION OF SENTIMENT RESULTS
+###############################################################################################################
+
+# POSITION SENTIMENT COLUMNS AFTER REUTERS STORY ID
+
+story_id_position = analysis_events.columns.get_loc(
+    "storyId"
+)
+
+analysis_events.insert(
+    story_id_position + 1,
+    "Disclosure Tone",
+    analysis_events.pop("Disclosure Tone")
+)
+
+analysis_events.insert(
+    story_id_position + 2,
+    "Disclosure Tone Score",
+    analysis_events.pop("Disclosure Tone Score")
+)
+
+
+###############################################################################################################
+# 4.8 EXPORT OF FINAL DATASET AND FINAL STATUS
+###############################################################################################################
+
+# USE A SEPARATE OUTPUT FILENAME ONLY FOR TEST RUNS
+
+if TEST_LIMIT is not None:
+
+    export_file = (
+        OUTPUT_DIR / "SPX_AI_EVENTS_FINANCIAL_ROBERTA_FULL_TEST.xlsx"
+    )
+
+else:
+
+    export_file = OUTPUT_FILE
+
+
+# EXPORT TO EXCEL
+
+analysis_events.to_excel(
+    export_file,
+    index=False
+)
+
+
+print("\nFINANCIAL-ROBERTA SENTIMENT ANALYSIS COMPLETE")
+
+print(
+    "Analyzed AI events:",
+    len(analysis_events)
+)
+
+print(
+    "Positive tone:",
+    analysis_events["Disclosure Tone"].eq("Positive").sum()
+)
+
+print(
+    "Neutral tone:",
+    analysis_events["Disclosure Tone"].eq("Neutral").sum()
+)
+
+print(
+    "Negative tone:",
+    analysis_events["Disclosure Tone"].eq("Negative").sum()
+)
+
+
+# VALIDATE COLUMN ORDER
+
+print("\nFinal column order:")
+
+print(
+    analysis_events.columns[
+        story_id_position:story_id_position + 4
+    ].tolist()
+)
+
+
+# CONFIRM EXPORT
+
+print("\nTotal columns:", len(analysis_events.columns))
+print("Final Excel saved as:", export_file)
