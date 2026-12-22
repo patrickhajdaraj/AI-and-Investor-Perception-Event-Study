@@ -1,0 +1,579 @@
+"""
+PART 5: CONTENT ANALYSIS - EVENT CATEGORIZATION
+
+Purpose:
+	- Categorizes the events according to their main content based on their full stories or headlines if full stories are not available
+
+Contained steps: 
+    - Loads the event dataset and manually categorized observations
+    - Identifies potentially related Reuters stories
+    - Prepares and validates the manually labeled training dataset
+    - Combines company names, headlines and available story excerpts
+    - Calculates classification probabilities across six categories
+    - Assigns categories to previously unclassified model inputs
+    - Exports the categorized dataset and trained classification model
+
+Input:
+    - Q5_MANUAL_CATEGORIZATION.xlsx
+    - SPX_AI_EVENTS_WITH_SENTIMENT.xlsx
+
+Output:
+    - SPX_AI_EVENTS_CATEGORIZED.xlsx
+    - Q5_SETFIT_MODEL_FOR_EVENT_CATEGORIZATION/
+
+Important notes:
+    - The manual dataset contains 300 reviewed observations
+    - Observations labeled as Unclassified are excluded from training
+    - All valid manually assigned category labels are used for training
+    - Installation of python -m pip install "setfit==1.2.0" pandas openpyxl scikit-learn required
+    - LSEG data is not required
+
+"""
+
+###############################################################################################################
+# 5.1 PREPARATIONS
+###############################################################################################################
+
+# IMPORT OF REQUIRED LIBRARIES
+
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+import hashlib
+import os
+import random
+import re
+
+import numpy as np
+import pandas as pd
+
+
+###############################################################################################################
+# 5.2 MODEL CONFIGURATION
+###############################################################################################################
+
+# SETTINGS FOR MODEL
+
+MODE = os.environ.get("Q5_MODE", "train").strip().lower()
+ROOT = Path(os.environ.get("Q5_PROJECT_ROOT", str(Path(__file__).resolve().parent.parent)))
+OUT = ROOT / "Output"
+SOURCE_FILE = Path(os.environ.get("Q5_SOURCE_FILE", str(OUT / "SPX_AI_EVENTS_WITH_SENTIMENT.xlsx")))
+MANUAL_FILE = Path(os.environ.get("Q5_MANUAL_FILE", str(ROOT / "Code" / "Q5_MANUAL_CATEGORIZATION.xlsx")))
+
+MODEL_DIR = OUT / "Q5_SETFIT_MODEL_FOR_EVENT_CATEGORIZATION"
+PREDICTIONS_FILE = OUT / "SPX_AI_EVENTS_CATEGORIZED.xlsx"
+
+BASE_MODEL = "sentence-transformers/all-mpnet-base-v2"
+DEVICE = "cpu"
+SEED = 42
+BATCH_SIZE = 16
+EMBEDDING_EPOCHS = 1
+PAIR_ITERATIONS = 8
+BODY_LEARNING_RATE = 2e-5
+MAX_TOKENS = 256
+MAX_STORY_CHARS = 2000
+
+CATEGORIES = [
+    "AI Capabilities & Infrastructure",
+    "AI Partnerships, Acquisitions & Alliances",
+    "AI Products & Services",
+    "AI Strategy & Transformation",
+    "AI Governance & Risk Management",
+    "AI Incidents & Legal Actions",
+]
+LEGACY_LABELS = {
+    "AI Incidents & Litigations": "AI Incidents & Legal Actions",
+    "Ambiguous": "Unclassified",
+    "Ambiguous / No Specific Category": "Unclassified",
+    "Ambiuguous": "Unclassified",
+}
+HEAD_PARAMS = {
+    "C": 1.0, "class_weight": "balanced", "solver": "lbfgs",
+    "max_iter": 2000, "random_state": SEED,
+}
+# ---------------------------------------------------------------------------
+
+
+###############################################################################################################
+# 5.3 DATA CLEANING AND INPUT VALIDATION
+###############################################################################################################
+
+def clean(value: object) -> str:
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip()
+
+
+def normalized(value: object) -> str:
+    return clean(value).casefold()
+
+
+def canonical_story_id(value: object) -> str:
+    # Reuters versions of one story: ...:1, ...:2, ...:3, etc.
+    return re.sub(r":\d+$", "", normalized(value))
+
+
+def require_columns(df: pd.DataFrame, required: set[str], what: str):
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"{what}: missing columns: {sorted(missing)}")
+
+
+def load_inputs():
+    for path in (SOURCE_FILE, MANUAL_FILE):
+        if not path.is_file():
+            raise FileNotFoundError(f"Required input file missing: {path}")
+
+    src = pd.read_excel(SOURCE_FILE, dtype={"Event_ID": str})
+    manual = pd.read_excel(MANUAL_FILE, dtype={"Event_ID": str})
+
+    require_columns(src, {"Event_ID", "Company Name", "Headline", "Story Text", "storyId"}, "Source")
+    require_columns(manual, {"Event_ID", "Company Name", "Headline", "Category"}, "Manual")
+    if "AI Disclosure Category" in src:
+        raise ValueError("SOURCE_FILE must be the UNCHANGED SPX_AI_EVENTS_WITH_SENTIMENT.xlsx, "
+                         "not a file containing old SetFit predictions.")
+
+    for df, name in ((src, "Source"), (manual, "Manual")):
+        df["Event_ID"] = df["Event_ID"].map(clean)
+        if df["Event_ID"].eq("").any() or df["Event_ID"].duplicated().any():
+            raise ValueError(f"{name} contains blank or duplicate Event_ID values.")
+
+    if len(manual) != 300:
+        raise ValueError(f"Expected 300 manual reviews; found {len(manual)}.")
+    if len(src) != 1546:
+        print(f"WARNING: Source now has {len(src)} events (previous export had 1546).", flush=True)
+
+    manual["Category"] = manual["Category"].map(clean).replace(LEGACY_LABELS)
+    invalid = set(manual["Category"]) - set(CATEGORIES) - {"Unclassified"}
+    if invalid:
+        raise ValueError(f"Unexpected manual labels: {sorted(invalid)}")
+
+    source_by_id = src.set_index("Event_ID")
+    unknown = set(manual["Event_ID"]) - set(source_by_id.index)
+    if unknown:
+        raise ValueError(f"Manual has Event_IDs not in source: {sorted(unknown)[:20]}")
+    for col in ("Headline", "Company Name"):
+        mismatched = [eid for eid, value in zip(manual["Event_ID"], manual[col])
+                      if normalized(value) != normalized(source_by_id.at[eid, col])]
+        if mismatched:
+            raise ValueError(f"Manual {col} mismatches source: {mismatched[:20]}")
+
+    print(f"Source: {len(src)} | Manual: {len(manual)} | Holdout: none", flush=True)
+    return src, manual
+
+
+class UnionFind:
+    def __init__(self, keys):
+        self.parent = {k: k for k in keys}
+
+    def find(self, key):
+        parent = self.parent
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    def union(self, a, b):
+        a, b = self.find(a), self.find(b)
+        if a != b:
+            self.parent[max(a, b)] = min(a, b)
+
+
+def duplicate_groups(src: pd.DataFrame) -> dict[str, str]:
+    """Group all same Reuters stories, including differently numbered versions.
+
+    Keys are: canonical storyId, exact normalized headline, and exact
+    normalized full story (if it has meaningful length). This grouping is
+    transitive and helps identify repeated stories and label conflicts.
+    """
+    uf = UnionFind(src["Event_ID"].tolist())
+    seen: dict[tuple[str, str], str] = {}
+    for eid, story, headline, body in src[
+        ["Event_ID", "storyId", "Headline", "Story Text"]
+    ].itertuples(index=False, name=None):
+        raw_body = normalized(body)
+        keys = [
+            ("story", canonical_story_id(story)),
+            ("headline", normalized(headline)),
+            ("body", hashlib.sha256(raw_body.encode("utf-8")).hexdigest()
+             if len(raw_body) > 80 else ""),
+        ]
+        for key in keys:
+            if not key[1]:
+                continue
+            first = seen.get(key)
+            if first is None:
+                seen[key] = eid
+            else:
+                uf.union(eid, first)
+    return {eid: uf.find(eid) for eid in src["Event_ID"]}
+
+
+
+###############################################################################################################
+# 5.4 PREPARATION AND VALIDATION OF TRAINING DATA
+###############################################################################################################
+
+
+def prepare_training(src, manual, groups):
+    # All six-class manual labels are used for training. Unclassified is not
+    # a seventh class and is excluded only from the training dataset.
+    excluded_unc = manual.loc[manual["Category"].eq("Unclassified")].copy()
+    valid = manual.loc[manual["Category"].isin(CATEGORIES)].copy()
+
+    src_by_id = src.set_index("Event_ID")
+    training = src_by_id.loc[valid["Event_ID"]].copy().reset_index()
+    training["Category"] = valid["Category"].to_numpy()
+
+    # Same Reuters story with differently labeled headlines may be a genuine
+    # company-specific difference; report rather than silently dropping it.
+    group_to_records = defaultdict(list)
+    for eid, cat in zip(valid["Event_ID"], valid["Category"]):
+        group_to_records[groups[eid]].append((eid, cat))
+    conflicts = [records for records in group_to_records.values()
+                 if len({cat for _, cat in records}) > 1]
+
+    print("\nTRAINING DATA CHECK", flush=True)
+    print(f"  Manual reviews: {len(manual)}", flush=True)
+    print(f"  Unclassified (excluded from SetFit training): {len(excluded_unc)}", flush=True)
+    print(f"  Training samples in six categories: {len(training)}", flush=True)
+    for cat in CATEGORIES:
+        print(f"    {cat}: {(training['Category'] == cat).sum()}", flush=True)
+    if conflicts:
+        print(f"  WARNING: {len(conflicts)} source-story group(s) contain differing manual labels.", flush=True)
+        for records in conflicts:
+            print("    " + " | ".join(f"{eid} -> {cat}" for eid, cat in records), flush=True)
+
+    if len(training) == 0 or set(CATEGORIES) - set(training["Category"]):
+        raise ValueError("One or more of the six classes has no training examples.")
+    if any((training["Category"] == c).sum() < 3 for c in CATEGORIES):
+        raise ValueError("At least 3 training observations per category required.")
+    return training, excluded_unc, conflicts
+
+
+###############################################################################################################
+# 5.5 TEXT PREPARATION FOR EVENT CLASSIFICATION
+###############################################################################################################
+
+def make_text(df: pd.DataFrame) -> list[str]:
+    result = []
+    for _, row in df.iterrows():
+        company = clean(row["Company Name"])
+        headline = clean(row["Headline"])
+        body = clean(row["Story Text"])[:MAX_STORY_CHARS]
+        if not headline:
+            raise ValueError(f"Missing headline for {row['Event_ID']}")
+        item = f"Company: {company}. Headline: {headline}."
+        if body:
+            item += f" Reuters story lead: {body}"
+        result.append(item)
+    return result
+
+
+
+###############################################################################################################
+# 5.6 INITIALIZATION AND TRAINING OF THE SETFIT MODEL
+###############################################################################################################
+
+def seed_all():
+    import torch
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
+    torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))
+
+
+def train_fresh_model(train: pd.DataFrame):
+    # Never load an existing fine-tuned model: base MPNet weights are fresh.
+    from datasets import Dataset
+    from setfit import SetFitModel, Trainer, TrainingArguments
+
+    seed_all()
+    model = SetFitModel.from_pretrained(
+        BASE_MODEL, device=DEVICE, labels=CATEGORIES,
+        head_params=dict(HEAD_PARAMS), trust_remote_code=False,
+    )
+    model.model_body.max_seq_length = MAX_TOKENS
+    dataset = Dataset.from_dict({
+        "text": make_text(train),
+        "label": [CATEGORIES.index(x) for x in train["Category"]],
+    })
+    args = TrainingArguments(
+        output_dir=str(OUT / "Q5_SETFIT_300_TEMP" / "fresh_final"),
+        batch_size=BATCH_SIZE,
+        num_epochs=EMBEDDING_EPOCHS,
+        num_iterations=PAIR_ITERATIONS,
+        body_learning_rate=BODY_LEARNING_RATE,
+        max_length=MAX_TOKENS,
+        seed=SEED,
+        report_to="none",
+        logging_strategy="no",
+        eval_strategy="no",
+        save_strategy="no",
+        show_progress_bar=False,
+        end_to_end=False,
+        use_amp=False,
+    )
+    print(f"\nStarting FRESH SetFit training with {len(train)} labeled events ...", flush=True)
+    trainer = Trainer(model=model, args=args, train_dataset=dataset)
+    trainer.train()
+    del trainer
+    print("Fresh training completed.", flush=True)
+    return model
+
+
+###############################################################################################################
+# 5.7 CALCULATION OF CLASSIFICATION PROBABILITIES
+###############################################################################################################
+
+def predict_probabilities(model, texts: list[str]) -> np.ndarray:
+    blocks = []
+    for start in range(0, len(texts), BATCH_SIZE):
+        batch = texts[start:start+BATCH_SIZE]
+        p = np.asarray(model.predict_proba(
+            batch, batch_size=BATCH_SIZE, as_numpy=True,
+            show_progress_bar=False), dtype=float)
+        if p.ndim != 2:
+            raise ValueError(f"Unexpected probability array: {p.shape}")
+        blocks.append(p)
+        if len(texts) > 100 and (start // BATCH_SIZE) % 10 == 0:
+            print(f"  Predicted {min(start+BATCH_SIZE, len(texts))}/{len(texts)}", flush=True)
+    matrix = np.concatenate(blocks, axis=0) if blocks else np.empty((0, len(CATEGORIES)))
+    classes = [int(x) for x in model.model_head.classes_]
+    if sorted(classes) != list(range(len(CATEGORIES))):
+        raise ValueError(f"Unexpected model head classes: {classes}")
+    matrix = matrix[:, np.argsort(classes)]
+    if matrix.shape != (len(texts), len(CATEGORIES)) or not np.isfinite(matrix).all():
+        raise ValueError(f"Invalid probability matrix: {matrix.shape}")
+    return matrix
+
+
+###############################################################################################################
+# 5.8 INTEGRATION AND EXPORT OF CLASSIFICATION RESULTS
+###############################################################################################################
+
+def write_categories_preserving_layout(category_data: pd.DataFrame):
+    """Insert ONE AI category column between storyId and Disclosure Tone.
+
+    Use a copy of the ORIGINAL Excel workbook to retain its existing content,
+    formatting, dates, sheet settings, and column widths. The original source
+    workbook is never modified. The destination is replaced only after checks.
+    """
+    from copy import copy
+    from tempfile import NamedTemporaryFile
+    from openpyxl import load_workbook
+    from openpyxl.utils import get_column_letter, range_boundaries
+    from openpyxl.worksheet.dimensions import DimensionHolder, ColumnDimension
+
+    require_columns(category_data, {"Event_ID", "AI Disclosure Category"}, "Categories")
+    classified = category_data[["Event_ID", "AI Disclosure Category"]].copy()
+    classified["Event_ID"] = classified["Event_ID"].map(clean)
+    classified["AI Disclosure Category"] = classified["AI Disclosure Category"].map(clean)
+    if classified["Event_ID"].eq("").any() or classified["Event_ID"].duplicated().any():
+        raise ValueError("Categorized data contains blank or duplicate Event_ID values.")
+    invalid = set(classified["AI Disclosure Category"]) - (set(CATEGORIES) | {"Unclassified"})
+    if invalid:
+        raise ValueError(f"Missing or unrecognized categories: {sorted(invalid)}")
+    category_by_id = dict(zip(classified["Event_ID"], classified["AI Disclosure Category"]))
+
+    wb = load_workbook(SOURCE_FILE)
+    candidates = []
+    for sheet in wb.worksheets:
+        row1 = [clean(cell.value) for cell in sheet[1]]
+        if "Event_ID" in row1 and "Headline" in row1 and "storyId" in row1:
+            candidates.append(sheet)
+    if len(candidates) != 1:
+        raise ValueError(f"Expected exactly one source event worksheet; found {len(candidates)}.")
+
+    ws = candidates[0]
+    headers = [clean(c.value) for c in ws[1]]
+    if "AI Disclosure Category" in headers:
+        raise ValueError("The ORIGINAL input already has an AI Disclosure Category column.")
+    if headers.count("Event_ID") != 1 or headers.count("storyId") != 1 or headers.count("Disclosure Tone") != 1:
+        raise ValueError("Expected unique Event_ID, storyId, and Disclosure Tone headers.")
+
+    event_col = headers.index("Event_ID") + 1
+    target_col = headers.index("storyId") + 2  # immediately after storyId
+    if headers[target_col - 1] != "Disclosure Tone":
+        raise ValueError("Disclosure Tone must immediately follow storyId in the original file.")
+    old_last_col = ws.max_column
+
+    # openpyxl moves cell values and their individual cell formatting
+    original_dimensions = {}
+    for key, dim in ws.column_dimensions.items():
+        start_col = dim.min or 0
+        end_col = dim.max or 0
+        if not start_col:
+            from openpyxl.utils.cell import column_index_from_string
+            start_col = column_index_from_string(key)
+        if not end_col:
+            end_col = start_col
+        for column_index in range(start_col, end_col + 1):
+            original_dimensions[column_index] = copy(dim)
+
+    if ws.tables:
+        raise ValueError("Source contains an Excel Table: its structured references require separate handling before inserting a column.")
+    if ws.merged_cells.ranges or ws.conditional_formatting or (ws.data_validations and ws.data_validations.dataValidation):
+        raise ValueError("Source contains merged cells or advanced formatting ranges that require a separate insertion-safe update.")
+    if any(cell.data_type == "f" for row in ws for cell in row):
+        raise ValueError("Source contains formulas; column insertion needs formula reference updates. No output was changed.")
+
+    old_filter = ws.auto_filter.ref
+    old_freeze = ws.freeze_panes
+    ws.insert_cols(target_col)
+
+    # Restore the original widths, hidden states and column styles at their shifted coordinates
+    dimensions = DimensionHolder(worksheet=ws)
+    for old_index, old_dim in sorted(original_dimensions.items()):
+        new_index = old_index + 1 if old_index >= target_col else old_index
+        letter = get_column_letter(new_index)
+        shifted_dim = copy(old_dim)
+        shifted_dim.index = letter
+        shifted_dim.min = None
+        shifted_dim.max = None
+        dimensions[letter] = shifted_dim
+    ws.column_dimensions = dimensions
+    new_letter = get_column_letter(target_col)
+    ws.column_dimensions[new_letter] = ColumnDimension(ws, index=new_letter, width=45)
+
+    # Keep the existing autofilter on all original data columns, now expanded
+    # by the single inserted category column.
+    if old_filter:
+        min_col, min_row, max_col, max_row = range_boundaries(old_filter)
+        if min_col <= target_col <= max_col + 1:
+            max_col += 1
+        elif min_col >= target_col:
+            min_col += 1
+            max_col += 1
+        ws.auto_filter.ref = (
+            f"{get_column_letter(min_col)}{min_row}:"
+            f"{get_column_letter(max_col)}{max_row}"
+        )
+
+    if old_freeze:
+        from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
+        frozen_letter, frozen_row = coordinate_from_string(old_freeze)
+        frozen_col = column_index_from_string(frozen_letter)
+        if frozen_col >= target_col:
+            ws.freeze_panes = f"{get_column_letter(frozen_col + 1)}{frozen_row}"
+
+    # Style the new header like the adjacent Disclosure Tone header and copy
+    # its text-cell styling, without modifying any original data cells.
+    new_header = ws.cell(1, target_col)
+    adjacent_header = ws.cell(1, target_col + 1)
+    if adjacent_header.has_style:
+        new_header._style = copy(adjacent_header._style)
+    new_header.value = "AI Disclosure Category"
+    new_header.number_format = "General"
+
+    used_ids = set()
+    for row_idx in range(2, ws.max_row + 1):
+        eid = clean(ws.cell(row_idx, event_col).value)
+        if not eid:
+            if any(ws.cell(row_idx, c).value is not None
+                   for c in range(1, old_last_col + 2) if c != target_col):
+                raise ValueError(f"Source row {row_idx} has data but no Event_ID.")
+            continue
+        if eid in used_ids:
+            raise ValueError(f"Source workbook has duplicate Event_ID: {eid}")
+        if eid not in category_by_id:
+            raise ValueError(f"No classification available for source Event_ID {eid}.")
+        used_ids.add(eid)
+        cell = ws.cell(row_idx, target_col)
+        adjacent = ws.cell(row_idx, target_col + 1)
+        if adjacent.has_style:
+            cell._style = copy(adjacent._style)
+        cell.value = category_by_id[eid]
+        cell.number_format = "General"
+
+    extra = set(category_by_id) - used_ids
+    if extra:
+        raise ValueError(f"Classifications with no matching source row: {sorted(extra)[:20]}")
+
+    # Save to a temporary file; replace the output only if verification passes.
+    with NamedTemporaryFile(dir=OUT, suffix=".xlsx", prefix=".q5_category_", delete=False) as t:
+        temp_path = Path(t.name)
+    try:
+        wb.save(temp_path)
+        verify = load_workbook(temp_path, read_only=True, data_only=False)
+        verify_sheet = verify[ws.title]
+        actual_headers = [clean(c.value) for c in next(verify_sheet.iter_rows(min_row=1, max_row=1))]
+        expected_headers = headers[:target_col-1] + ["AI Disclosure Category"] + headers[target_col-1:]
+        if actual_headers != expected_headers:
+            raise AssertionError("Existing column order changed unexpectedly.")
+        verify_labels = {clean(row[event_col-1]): clean(row[target_col-1])
+                         for row in verify_sheet.iter_rows(min_row=2, values_only=True)
+                         if clean(row[event_col-1])}
+        if verify_labels != category_by_id:
+            raise AssertionError("Classification mapping changed while saving workbook.")
+        verify.close()
+        os.replace(temp_path, PREDICTIONS_FILE)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+    print(f"Preserved original workbook layout; inserted category column {get_column_letter(target_col)} between storyId and Disclosure Tone.", flush=True)
+    print(f"Classified {len(used_ids)} events: {PREDICTIONS_FILE}", flush=True)
+
+
+def export_predictions(model, src, manual):
+    """Train mode: preserve manually reviewed labels and predict remaining events."""
+    result = src[["Event_ID"]].copy()
+    manual_lookup = dict(zip(manual["Event_ID"], manual["Category"]))
+    result["AI Disclosure Category"] = result["Event_ID"].map(manual_lookup)
+    to_predict = result.index[result["AI Disclosure Category"].isna()].tolist()
+    print(f"Predicting {len(to_predict)} events without manual labels ...", flush=True)
+    if to_predict:
+        prob = predict_probabilities(model, make_text(src.loc[to_predict]))
+        predicted = np.asarray(CATEGORIES, dtype=object)[prob.argmax(axis=1)]
+        result.loc[to_predict, "AI Disclosure Category"] = predicted
+    if result["AI Disclosure Category"].map(clean).eq("").any():
+        raise AssertionError("Some event categories are still empty.")
+
+    model.save_pretrained(str(MODEL_DIR))
+    write_categories_preserving_layout(result)
+    print(f"Model saved: {MODEL_DIR}", flush=True)
+
+
+###############################################################################################################
+# 5.9 EXECUTION OF THE EVENT CLASSIFICATION PIPELINE
+###############################################################################################################
+
+def main():
+    if MODE not in {"check", "train"}:
+        raise ValueError("Q5_MODE must be 'check' or 'train'.")
+
+    src, manual = load_inputs()
+    groups = duplicate_groups(src)
+    train, unclassified, conflicts = prepare_training(src, manual, groups)
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    if MODE == "train" and (MODEL_DIR.exists() or PREDICTIONS_FILE.exists()):
+        raise FileExistsError(
+            "Model directory or SPX_AI_EVENTS_CATEGORIZED.xlsx already exists. "
+            "Archive/rename the previous output before starting a fresh training run."
+        )
+
+    if MODE == "check":
+        print("\nCHECK completed. No model was initialized, trained, or changed.", flush=True)
+        return
+
+    import setfit
+    if setfit.__version__ != "1.2.0":
+        raise RuntimeError(f"Expected setfit==1.2.0; found {setfit.__version__}.")
+    print("\nMODEL DOCUMENTATION (all settings fixed in this script)", flush=True)
+    print(f"  Base model: {BASE_MODEL} | Device: {DEVICE} | Seed: {SEED}", flush=True)
+    print(f"  SetFit version: {setfit.__version__} | Batch size: {BATCH_SIZE}", flush=True)
+    print(f"  Embedding epochs: {EMBEDDING_EPOCHS} | Pair iterations: {PAIR_ITERATIONS}", flush=True)
+    print(f"  Body learning rate: {BODY_LEARNING_RATE} | Max tokens: {MAX_TOKENS}", flush=True)
+    print(f"  Text limit: first {MAX_STORY_CHARS} story characters", flush=True)
+    print(f"  Classification head: {HEAD_PARAMS}", flush=True)
+    print(f"  Manual labels: {MANUAL_FILE}", flush=True)
+    print(f"  Source events: {SOURCE_FILE}", flush=True)
+    print("  Holdout: none (all valid manual labels included in training)", flush=True)
+    model = train_fresh_model(train)
+    export_predictions(model, src, manual)
+
+if __name__ == "__main__":
+    main()
